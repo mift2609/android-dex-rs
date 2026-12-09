@@ -27,7 +27,7 @@ cargo run --release          # needs: adb, scrcpy>=3, a connected device with US
 
 - [x] device detect, app grid, launch in virtual display, taskbar, battery
 - [x] real app labels/icons (APK pulled once, parsed with `apk-info`, disk-cached)
-- [ ] window focus/raise for an already-running app (currently one window per click)
+- [x] focus/raise an already-open app window (niri IPC; wmctrl fallback on X11)
 - [x] notification stream (`dumpsys notification` parser)
 - [x] media session panel (`dumpsys media_session`)
 - [x] volume / wake / sleep / kill-app shortcuts, screenshot viewer

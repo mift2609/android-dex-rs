@@ -134,6 +134,20 @@ impl DexApp {
             self.status = "no device".into();
             return;
         };
+        // Already open? Raise its window instead of spawning a second one.
+        if let Some(title) = self
+            .windows
+            .iter()
+            .find(|w| w.pkg == pkg)
+            .map(|w| w.title.clone())
+        {
+            self.status = if scrcpy::focus(&title) {
+                format!("focused {label}")
+            } else {
+                format!("{label} already open (no compositor ipc)")
+            };
+            return;
+        }
         match scrcpy::launch(&serial, pkg, label, self.width, self.height, self.dpi) {
             Ok(w) => {
                 self.status = format!("launched {label}");

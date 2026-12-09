@@ -178,6 +178,7 @@ dependencies = [
  "apk-info",
  "eframe",
  "image",
+ "serde_json",
 ]
 
 [[package]]
