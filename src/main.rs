@@ -27,6 +27,8 @@ struct DexApp {
     root: bool,
     notifs: Vec<Notif>,
     media: Vec<Media>,
+    shot: Option<eframe::egui::TextureHandle>,
+    show_shot: bool,
     status: String,
     rx: Option<Receiver<Report>>,
     filter: String,
@@ -46,6 +48,8 @@ impl DexApp {
             root: false,
             notifs: Vec::new(),
             media: Vec::new(),
+            shot: None,
+            show_shot: false,
             status: "starting…".into(),
             rx: None,
             filter: String::new(),
@@ -95,8 +99,29 @@ impl DexApp {
         });
     }
 
-    fn launch(&mut self, pkg: &str, label: &str) {
+    /// Grab a PNG from the device and turn it into a texture.
+    fn screenshot(&mut self, ctx: &eframe::egui::Context) {
         let Some(serial) = self.serial() else {
+            self.status = "no device".into();
+            return;
+        };
+        match adb::screenshot(&serial) {
+            Ok(bytes) => match image::load_from_memory(&bytes) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color = eframe::egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    self.shot = Some(ctx.load_texture("shot", color, eframe::egui::TextureOptions::LINEAR));
+                    self.show_shot = true;
+                    self.status = "screenshot".into();
+                }
+                Err(e) => self.status = format!("decode: {e}"),
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn launch(&mut self, pkg: &str, label: &str) {        let Some(serial) = self.serial() else {
             self.status = "no device".into();
             return;
         };
@@ -185,6 +210,9 @@ impl eframe::App for DexApp {
                 }
                 if ui.button("Refresh").clicked() {
                     self.refresh();
+                }
+                if ui.button("Screenshot").clicked() {
+                    self.screenshot(&ctx);
                 }
                 ui.separator();
                 ui.label("display");
@@ -303,6 +331,7 @@ impl eframe::App for DexApp {
             ui.separator();
             let filter = self.filter.to_lowercase();
             let mut to_launch: Option<(String, String)> = None;
+            let mut to_stop: Option<String> = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for a in &self.apps {
@@ -316,14 +345,38 @@ impl eframe::App for DexApp {
                         if btn.clicked() {
                             to_launch = Some((a.pkg.clone(), a.label.clone()));
                         }
-                        btn.on_hover_text(&a.pkg);
+                        let btn = btn.on_hover_text(&a.pkg);
+                        btn.context_menu(|ui| {
+                            if ui.button("Open").clicked() {
+                                to_launch = Some((a.pkg.clone(), a.label.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Stop app").clicked() {
+                                to_stop = Some(a.pkg.clone());
+                                ui.close();
+                            }
+                        });
                     }
                 });
             });
             if let Some((pkg, label)) = to_launch {
                 self.launch(&pkg, &label);
             }
+            if let Some(pkg) = to_stop {
+                self.act(Act::Stop(pkg));
+            }
         });
+
+        if self.show_shot {
+            let mut open = true;
+            if let Some(tex) = &self.shot {
+                let img = egui::load::SizedTexture::new(tex.id(), tex.resolution_vec2());
+                egui::Window::new("Screenshot").open(&mut open).show(&ctx, |ui| {
+                    ui.image(img);
+                });
+            }
+            self.show_shot = open;
+        }
     }
 }
 

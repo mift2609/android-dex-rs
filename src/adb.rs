@@ -254,6 +254,22 @@ pub fn keyevent(serial: &str, code: &str) -> Result<String, String> {
     sh(serial, &format!("input keyevent {code}"))
 }
 
+pub fn run_bytes(args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("adb")
+        .args(args)
+        .output()
+        .map_err(|e| format!("adb not runnable: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(out.stdout)
+}
+
+/// PNG screenshot of the device's main display.
+pub fn screenshot(serial: &str) -> Result<Vec<u8>, String> {
+    run_bytes(&["-s", serial, "exec-out", "screencap", "-p"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
