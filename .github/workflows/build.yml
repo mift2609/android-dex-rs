@@ -9,7 +9,7 @@ jobs:
   linux:
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: System deps (eframe/egui)
         run: |
           sudo apt-get update
@@ -28,7 +28,7 @@ jobs:
           cp target/release/android-dex-rs dist/
           cp -r assets dist/ 2>/dev/null || true
           tar -C dist -czf android-dex-rs-linux-x86_64.tar.gz .
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: android-dex-rs-linux-x86_64
           path: android-dex-rs-linux-x86_64.tar.gz
