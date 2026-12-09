@@ -126,6 +126,134 @@ pub fn is_root(serial: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notif {
+    pub pkg: String,
+    pub title: String,
+    pub text: String,
+}
+
+/// Active notifications from `dumpsys notification --noredact`.
+pub fn notifications(serial: &str) -> Vec<Notif> {
+    let Ok(text) = sh(serial, "dumpsys notification --noredact") else {
+        return vec![];
+    };
+    parse_notifications(&text)
+}
+
+pub fn parse_notifications(text: &str) -> Vec<Notif> {
+    let mut out: Vec<Notif> = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("StatusBarNotification(") {
+            break; // second listing: duplicates, no extras
+        }
+        let t = line.trim();
+        if t.starts_with("NotificationRecord(") {
+            out.push(Notif { pkg: field(t, "pkg="), title: String::new(), text: String::new() });
+            continue;
+        }
+        let Some(cur) = out.last_mut() else { continue };
+        if cur.title.is_empty() {
+            if let Some(v) = paren_value(t, "android.title=") {
+                cur.title = v;
+                continue;
+            }
+        }
+        if cur.text.is_empty() {
+            if let Some(v) = paren_value(t, "android.text=") {
+                cur.text = v;
+            }
+        }
+    }
+    out.retain(|n| !n.title.is_empty() || !n.text.is_empty());
+    out
+}
+
+/// First whitespace-delimited token after `key`.
+fn field(line: &str, key: &str) -> String {
+    line.find(key)
+        .map(|i| line[i + key.len()..].split_whitespace().next().unwrap_or("").to_string())
+        .unwrap_or_default()
+}
+
+/// `android.title=String (Hello)` / `=SpannableString (Hi)` → `Hello`.
+fn paren_value(line: &str, key: &str) -> Option<String> {
+    let rest = &line[line.find(key)? + key.len()..];
+    let open = rest.find('(')?;
+    let close = rest.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    Some(rest[open + 1..close].to_string())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Media {
+    pub pkg: String,
+    pub state: Option<i32>,
+    pub title: String,
+    pub artist: String,
+}
+
+/// Current media sessions from `dumpsys media_session`.
+pub fn media(serial: &str) -> Vec<Media> {
+    let Ok(text) = sh(serial, "dumpsys media_session") else {
+        return vec![];
+    };
+    parse_media(&text)
+}
+
+pub fn parse_media(text: &str) -> Vec<Media> {
+    let mut out: Vec<Media> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(pkg) = t.strip_prefix("package=") {
+            out.push(Media {
+                pkg: pkg.trim().to_string(),
+                state: None,
+                title: String::new(),
+                artist: String::new(),
+            });
+            continue;
+        }
+        let Some(cur) = out.last_mut() else { continue };
+        if let Some(rest) = t.strip_prefix("state=PlaybackState {") {
+            cur.state = rest
+                .split(',')
+                .find_map(|kv| kv.trim().strip_prefix("state="))
+                .and_then(|v| v.trim().parse().ok());
+        } else if let Some(rest) = t.strip_prefix("metadata:") {
+            if let Some(i) = rest.find("description=") {
+                let desc = &rest[i + "description=".len()..];
+                let mut parts = desc.splitn(2, ", ");
+                cur.title = parts.next().unwrap_or("").trim().to_string();
+                cur.artist = parts.next().unwrap_or("").trim().to_string();
+            }
+        }
+    }
+    out.retain(|m| !m.title.is_empty() || m.state.is_some());
+    out
+}
+
+// ---- actions ----
+
+pub fn force_stop(serial: &str, pkg: &str) -> Result<String, String> {
+    sh(serial, &format!("am force-stop {pkg}"))
+}
+
+pub fn media_dispatch(serial: &str, key: &str) -> Result<String, String> {
+    sh(serial, &format!("cmd media_session dispatch {key}"))
+}
+
+/// dir: raise | lower | mute | same
+pub fn volume(serial: &str, dir: &str) -> Result<String, String> {
+    sh(serial, &format!("cmd media_session volume --stream 3 --adj {dir}"))
+}
+
+pub fn keyevent(serial: &str, code: &str) -> Result<String, String> {
+    sh(serial, &format!("input keyevent {code}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +279,26 @@ mod tests {
     #[test]
     fn battery_level() {
         assert_eq!(parse_battery("  status: 2\n  level: 53\n"), Some(53));
+    }
+
+    #[test]
+    fn notif_parsed() {
+        let t = "  Notification List:\n    NotificationRecord(0x1: pkg=com.sec.android.daemonapp user=UserHandle{0} id=5 tag=null importance=3 key=x)\n      icon=Icon(typ=RESOURCE pkg=com.sec.android.daemonapp id=0x1)\n            extras={\n                android.title=String (Jakarta | Hujan)\n                android.text=String (Hujan akan berhenti semalam)\n            }\n    StatusBarNotification(pkg=android id=47 key=y)\n";
+        let n = parse_notifications(t);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].pkg, "com.sec.android.daemonapp");
+        assert_eq!(n[0].title, "Jakarta | Hujan");
+        assert_eq!(n[0].text, "Hujan akan berhenti semalam");
+    }
+
+    #[test]
+    fn media_parsed() {
+        let t = "Sessions Stack - have 1 sessions:\n  Player com.spotify.music/Player/1 (userId=0)\n    package=com.spotify.music\n    launchIntent=null\n    state=PlaybackState {state=3, position=1, speed=1.0}\n    metadata: size=1, description=Song, Artist\n";
+        let m = parse_media(t);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].pkg, "com.spotify.music");
+        assert_eq!(m[0].state, Some(3));
+        assert_eq!(m[0].title, "Song");
+        assert_eq!(m[0].artist, "Artist");
     }
 }

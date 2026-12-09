@@ -4,7 +4,7 @@ mod scrcpy;
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 
-use adb::{App, Device};
+use adb::{App, Device, Media, Notif};
 use scrcpy::Window;
 
 /// Everything pulled from the device in one background pass.
@@ -13,6 +13,8 @@ struct Report {
     apps: Vec<App>,
     battery: Option<u8>,
     root: bool,
+    notifs: Vec<Notif>,
+    media: Vec<Media>,
     error: Option<String>,
 }
 
@@ -23,6 +25,8 @@ struct DexApp {
     windows: Vec<Window>,
     battery: Option<u8>,
     root: bool,
+    notifs: Vec<Notif>,
+    media: Vec<Media>,
     status: String,
     rx: Option<Receiver<Report>>,
     filter: String,
@@ -40,6 +44,8 @@ impl DexApp {
             windows: Vec::new(),
             battery: None,
             root: false,
+            notifs: Vec::new(),
+            media: Vec::new(),
             status: "starting…".into(),
             rx: None,
             filter: String::new(),
@@ -70,17 +76,19 @@ impl DexApp {
                     apps: vec![],
                     battery: None,
                     root: false,
+                    notifs: vec![],
+                    media: vec![],
                     error: Some(e),
                 },
                 Ok(devices) => {
                     let serial = devices.first().map(|d| d.serial.clone());
-                    let apps = serial
-                        .as_deref()
-                        .and_then(|s| adb::launchable_apps(s).ok())
-                        .unwrap_or_default();
-                    let battery = serial.as_deref().and_then(adb::battery);
-                    let root = serial.as_deref().map(adb::is_root).unwrap_or(false);
-                    Report { devices, apps, battery, root, error: None }
+                    let s = serial.as_deref();
+                    let apps = s.and_then(|s| adb::launchable_apps(s).ok()).unwrap_or_default();
+                    let battery = s.and_then(adb::battery);
+                    let root = s.map(adb::is_root).unwrap_or(false);
+                    let notifs = s.map(adb::notifications).unwrap_or_default();
+                    let media = s.map(adb::media).unwrap_or_default();
+                    Report { devices, apps, battery, root, notifs, media, error: None }
                 }
             };
             let _ = tx.send(report);
@@ -102,6 +110,29 @@ impl DexApp {
     }
 }
 
+enum Act {
+    Dispatch(&'static str),
+    Vol(&'static str),
+    Key(&'static str),
+    Stop(String),
+}
+
+impl DexApp {
+    fn act(&mut self, a: Act) {
+        let Some(serial) = self.serial() else { return };
+        let r = match a {
+            Act::Dispatch(k) => adb::media_dispatch(&serial, k),
+            Act::Vol(d) => adb::volume(&serial, d),
+            Act::Key(k) => adb::keyevent(&serial, k),
+            Act::Stop(pkg) => adb::force_stop(&serial, &pkg),
+        };
+        self.status = match r {
+            Ok(_) => "ok".into(),
+            Err(e) => e,
+        };
+    }
+}
+
 impl eframe::App for DexApp {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
         use eframe::egui;
@@ -114,6 +145,8 @@ impl eframe::App for DexApp {
                 self.apps = r.apps;
                 self.battery = r.battery;
                 self.root = r.root;
+                self.notifs = r.notifs;
+                self.media = r.media;
                 self.device = self.device.min(self.devices.len().saturating_sub(1));
                 self.status = match r.error {
                     Some(e) => e,
@@ -185,6 +218,81 @@ impl eframe::App for DexApp {
             ui.horizontal(|ui| {
                 ui.weak(&self.status);
             });
+        });
+
+        egui::Panel::right("side").default_size(320.0).show(ui, |ui| {
+            let mut acts: Vec<Act> = Vec::new();
+            ui.horizontal(|ui| {
+                ui.strong(format!("Notifications ({})", self.notifs.len()));
+                if ui.small_button("⟳").clicked() {
+                    self.refresh();
+                }
+            });
+            egui::ScrollArea::vertical().max_height(240.0).id_salt("notifs")
+                .show(ui, |ui| {
+                    for n in &self.notifs {
+                        ui.group(|ui| {
+                            ui.strong(&n.title);
+                            if !n.text.is_empty() {
+                                ui.label(&n.text);
+                            }
+                            ui.weak(&n.pkg);
+                        });
+                    }
+                });
+            ui.separator();
+            ui.strong("Media");
+            if self.media.is_empty() {
+                ui.weak("no active session");
+            }
+            for m in &self.media {
+                ui.group(|ui| {
+                    ui.strong(if m.title.is_empty() { &m.pkg } else { &m.title });
+                    if !m.artist.is_empty() {
+                        ui.label(&m.artist);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("⏮").clicked() {
+                            acts.push(Act::Dispatch("previous"));
+                        }
+                        if ui.button("⏯").clicked() {
+                            acts.push(Act::Dispatch("play-pause"));
+                        }
+                        if ui.button("⏭").clicked() {
+                            acts.push(Act::Dispatch("next"));
+                        }
+                    });
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Vol −").clicked() {
+                    acts.push(Act::Vol("lower"));
+                }
+                if ui.button("Vol +").clicked() {
+                    acts.push(Act::Vol("raise"));
+                }
+                if ui.button("Mute").clicked() {
+                    acts.push(Act::Key("KEYCODE_VOLUME_MUTE"));
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Wake").clicked() {
+                    acts.push(Act::Key("KEYCODE_WAKEUP"));
+                }
+                if ui.button("Sleep").clicked() {
+                    acts.push(Act::Key("KEYCODE_SLEEP"));
+                }
+                if ui.button("Home").clicked() {
+                    acts.push(Act::Key("KEYCODE_HOME"));
+                }
+                if ui.button("Back").clicked() {
+                    acts.push(Act::Key("KEYCODE_BACK"));
+                }
+            });
+            for a in acts {
+                self.act(a);
+            }
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
