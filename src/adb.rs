@@ -150,6 +150,12 @@ pub fn start_on_display(
     )
 }
 
+/// Inject an `input` event into a specific display (mouse/keyboard on the DeX
+/// desktop). `args` is the command + operands, e.g. `tap 100 200`.
+pub fn input_display(serial: &str, display: i64, args: &str) -> Result<String, String> {
+    sh(serial, &format!("input -d {display} {args}"))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notif {
     pub pkg: String,

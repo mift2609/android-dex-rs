@@ -8,9 +8,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 
 use adb::{App, Device, Media, Notif};
-use scrcpy::Window;
-
-const DESKTOP_TITLE: &str = "Android DEX Desktop";
+use scrcpy::Stream;
 
 /// Everything pulled from the device in one background pass.
 struct Report {
@@ -34,7 +32,11 @@ struct DexApp {
     devices: Vec<Device>,
     device: usize,
     apps: Vec<App>,
-    desktop: Option<Window>,
+    desktop: Option<Stream>,
+    video: Option<eframe::egui::TextureHandle>,
+    drag_from: Option<(f32, f32)>,
+    stream_rx: Option<Receiver<Result<Stream, String>>>,
+    autostart: bool,
     pending: Option<Pending>,
     battery: Option<u8>,
     root: bool,
@@ -63,6 +65,10 @@ impl DexApp {
             device: 0,
             apps: Vec::new(),
             desktop: None,
+            video: None,
+            drag_from: None,
+            stream_rx: None,
+            autostart: std::env::var("DEX_AUTOSTART").is_ok(),
             pending: None,
             battery: None,
             root: false,
@@ -147,31 +153,27 @@ impl DexApp {
         }
     }
 
-    /// Open (or raise) the DeX desktop window.
+    /// Start mirroring a fresh DeX virtual display into this window (async, so
+    /// the UI thread is never blocked while the server boots).
     fn open_desktop(&mut self) {
         let Some(serial) = self.serial() else {
             self.status = "no device".into();
             return;
         };
-        if let Some(w) = &self.desktop {
-            let title = w.title.clone();
-            self.status = if scrcpy::focus(&title) {
-                "desktop focused".into()
-            } else {
-                "desktop already open".into()
-            };
+        if self.desktop.is_some() || self.stream_rx.is_some() {
+            self.status = "desktop already running".into();
             return;
         }
         if let Err(e) = adb::enable_desktop(&serial) {
             self.status = e;
         }
-        match scrcpy::launch_desktop(&serial, DESKTOP_TITLE, self.width, self.height, self.dpi) {
-            Ok(w) => {
-                self.desktop = Some(w);
-                self.status = "desktop starting…".into();
-            }
-            Err(e) => self.status = format!("scrcpy failed: {e}"),
-        }
+        let (w, h, dpi) = (self.width, self.height, self.dpi);
+        let (tx, rx) = channel();
+        self.stream_rx = Some(rx);
+        self.status = "starting desktop…".into();
+        thread::spawn(move || {
+            let _ = tx.send(Stream::start(&serial, w, h, dpi));
+        });
     }
 
     /// Launch an app as a freeform window on the desktop display, starting the
@@ -198,21 +200,27 @@ impl DexApp {
     /// Once the display id is known, start the pending app on it.
     fn flush_pending(&mut self) {
         let Some(p) = self.pending.as_ref() else { return };
-        let Some(id) = self.desktop.as_ref().and_then(|w| w.display()) else {
+        let Some(id) = self.desktop.as_ref().and_then(|s| s.display()) else {
             return;
         };
         let Some(serial) = self.serial() else { return };
         let (pkg, label, activity) = (p.pkg.clone(), p.label.clone(), p.activity.clone());
         self.status = match adb::start_on_display(&serial, id, &pkg, &activity) {
-            Ok(_) => {
-                if let Some(w) = &self.desktop {
-                    scrcpy::focus(&w.title);
-                }
-                format!("{label} → display {id}")
-            }
+            Ok(_) => format!("{label} → display {id}"),
             Err(e) => e,
         };
         self.pending = None;
+    }
+
+    /// Forward a mouse/keyboard event to the desktop display.
+    fn inject(&mut self, args: &str) {
+        let (Some(serial), Some(id)) = (self.serial(), self.desktop.as_ref().and_then(|s| s.display()))
+        else {
+            return;
+        };
+        if let Err(e) = adb::input_display(&serial, id, args) {
+            self.status = e;
+        }
     }
 
     /// Real label when known, else the package-derived fallback.
@@ -357,14 +365,62 @@ impl eframe::App for DexApp {
             }
         }
 
-        // Drop the desktop window when its scrcpy exited; then start any app
-        // that was waiting for the display id.
-        if let Some(w) = &mut self.desktop {
-            if !w.alive() {
+        // Async desktop start result.
+        if let Some(rx) = &self.stream_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.stream_rx = None;
+                match res {
+                    Ok(s) => {
+                        self.desktop = Some(s);
+                        self.status = "desktop live".into();
+                    }
+                    Err(e) => self.status = format!("stream failed: {e}"),
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+
+        // Test hook: auto-start the desktop once the device is known.
+        if self.autostart
+            && self.desktop.is_none()
+            && self.stream_rx.is_none()
+            && self.serial().is_some()
+        {
+            self.autostart = false;
+            self.open_desktop();
+        }
+
+        // Drop the stream when its scrcpy server exited; then start any app that
+        // was waiting for the display id.
+        if let Some(s) = &mut self.desktop {
+            if !s.alive() {
                 self.desktop = None;
+                self.video = None;
             }
         }
         self.flush_pending();
+
+        // Pull the newest decoded frame into a texture and keep repainting.
+        if let Some(s) = &self.desktop {
+            if let Some(f) = s.latest() {
+                let color = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                    [f.width as usize, f.height as usize],
+                    &f.rgba,
+                );
+                match &mut self.video {
+                    Some(t) => t.set(color, eframe::egui::TextureOptions::LINEAR),
+                    None => {
+                        self.video = Some(ctx.load_texture(
+                            "mirror",
+                            color,
+                            eframe::egui::TextureOptions::LINEAR,
+                        ))
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
 
         // Drain incremental label/icon results as they resolve.
         if self.label_rx.is_some() {
@@ -426,39 +482,27 @@ impl eframe::App for DexApp {
 
         egui::Panel::bottom("tasks").show(ui, |ui| {
             let mut close = false;
-            let mut focus = false;
             ui.horizontal_wrapped(|ui| {
                 match &self.desktop {
                     None => {
                         ui.weak("no desktop — press Desktop or pick an app");
                     }
-                    Some(w) => {
-                        ui.group(|ui| {
-                            let id = w
-                                .display()
-                                .map(|d| format!("  (display {d})"))
-                                .unwrap_or_default();
-                            ui.label(format!("{}{id}", w.title));
-                            if ui.small_button("⬈").clicked() {
-                                focus = true;
-                            }
-                            if ui.small_button("✕").clicked() {
-                                close = true;
-                            }
-                        });
+                    Some(s) => {
+                        let id = s
+                            .display()
+                            .map(|d| format!("display {d}"))
+                            .unwrap_or_else(|| "display…".into());
+                        ui.label(format!("{}×{} · {id}", s.width, s.height));
+                        if ui.small_button("✕").clicked() {
+                            close = true;
+                        }
                     }
                 }
             });
-            if focus {
-                if let Some(w) = &self.desktop {
-                    scrcpy::focus(&w.title);
-                }
-            }
             if close {
-                if let Some(mut w) = self.desktop.take() {
-                    let _ = w.child.kill();
-                    self.status = "desktop closed".into();
-                }
+                self.desktop = None;
+                self.video = None;
+                self.status = "desktop closed".into();
             }
             ui.horizontal(|ui| {
                 ui.weak(&self.status);
@@ -541,55 +585,107 @@ impl eframe::App for DexApp {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            let mut to_launch: Option<(String, String, String)> = None;
+            let mut to_stop: Option<String> = None;
+            let mut to_keymap: Option<String> = None;
+            let filter = self.filter.to_lowercase();
             ui.horizontal(|ui| {
                 ui.label("Filter");
                 ui.text_edit_singleline(&mut self.filter);
             });
-            ui.separator();
-            let filter = self.filter.to_lowercase();
-            let mut to_launch: Option<(String, String, String)> = None;
-            let mut to_stop: Option<String> = None;
-            let mut to_keymap: Option<String> = None;
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for a in &self.apps {
-                        let lbl = self.app_label(a);
-                        if !filter.is_empty()
-                            && !lbl.to_lowercase().contains(&filter)
-                            && !a.pkg.to_lowercase().contains(&filter)
-                        {
-                            continue;
-                        }
-                        let b = match self.icons.get(&a.pkg) {
-                            Some(tex) => {
-                                let img = egui::Image::from_texture(tex)
-                                    .fit_to_exact_size(egui::vec2(32.0, 32.0));
-                                egui::Button::image_and_text(img, &lbl)
+            egui::ScrollArea::horizontal()
+                .id_salt("apps")
+                .max_height(64.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for a in &self.apps {
+                            let lbl = self.app_label(a);
+                            if !filter.is_empty()
+                                && !lbl.to_lowercase().contains(&filter)
+                                && !a.pkg.to_lowercase().contains(&filter)
+                            {
+                                continue;
                             }
-                            None => egui::Button::new(&lbl),
-                        };
-                        let btn = ui.add_sized([180.0, 64.0], b);
-                        if btn.clicked() {
-                            to_launch = Some((a.pkg.clone(), lbl.clone(), a.activity.clone()));
-                        }
-                        let btn = btn.on_hover_text(&a.pkg);
-                        btn.context_menu(|ui| {
-                            if ui.button("Open").clicked() {
+                            let b = match self.icons.get(&a.pkg) {
+                                Some(tex) => {
+                                    let img = egui::Image::from_texture(tex)
+                                        .fit_to_exact_size(egui::vec2(24.0, 24.0));
+                                    egui::Button::image_and_text(img, &lbl)
+                                }
+                                None => egui::Button::new(&lbl),
+                            };
+                            let btn = ui.add_sized([140.0, 48.0], b);
+                            if btn.clicked() {
                                 to_launch = Some((a.pkg.clone(), lbl.clone(), a.activity.clone()));
-                                ui.close();
                             }
-                            if ui.button("Stop app").clicked() {
-                                to_stop = Some(a.pkg.clone());
-                                ui.close();
-                            }
-                            if ui.button("Keymap…").clicked() {
-                                to_keymap = Some(a.pkg.clone());
-                                ui.close();
-                            }
-                        });
-                    }
+                            let btn = btn.on_hover_text(&a.pkg);
+                            btn.context_menu(|ui| {
+                                if ui.button("Open").clicked() {
+                                    to_launch =
+                                        Some((a.pkg.clone(), lbl.clone(), a.activity.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Stop app").clicked() {
+                                    to_stop = Some(a.pkg.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Keymap…").clicked() {
+                                    to_keymap = Some(a.pkg.clone());
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
                 });
-            });
+            ui.separator();
+
+            // Live DeX mirror; the mouse maps to touch on the virtual display.
+            let mirror = self.video.as_ref().map(|t| t.id());
+            if let Some(tex_id) = mirror {
+                let (dw, dh) = self
+                    .desktop
+                    .as_ref()
+                    .map(|s| (s.width, s.height))
+                    .unwrap_or((1, 1));
+                let avail = ui.available_size();
+                let scale = (avail.x / dw as f32).min(avail.y / dh as f32).max(0.05);
+                let size = egui::vec2(dw as f32 * scale, dh as f32 * scale);
+                let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                ui.painter().image(
+                    tex_id,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                let to_dev = |p: egui::Pos2| -> (i64, i64) {
+                    (
+                        ((p.x - rect.min.x) / rect.width() * dw as f32) as i64,
+                        ((p.y - rect.min.y) / rect.height() * dh as f32) as i64,
+                    )
+                };
+                if resp.clicked() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let (x, y) = to_dev(p);
+                        self.inject(&format!("tap {x} {y}"));
+                    }
+                }
+                if resp.drag_started() {
+                    self.drag_from = resp
+                        .interact_pointer_pos()
+                        .map(|p| { let (x, y) = to_dev(p); (x as f32, y as f32) });
+                }
+                if resp.drag_stopped() {
+                    if let (Some(f), Some(p)) = (self.drag_from.take(), resp.interact_pointer_pos()) {
+                        let (x, y) = to_dev(p);
+                        self.inject(&format!("swipe {} {} {x} {y} 200", f.0 as i64, f.1 as i64));
+                    }
+                }
+            } else if self.desktop.is_some() {
+                ui.weak("waiting for video…");
+            } else {
+                ui.weak("no desktop — press Desktop to mirror the DeX display");
+            }
+
             if let Some((pkg, label, activity)) = to_launch {
                 self.open_app(&pkg, &label, &activity);
             }
