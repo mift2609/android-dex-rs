@@ -28,7 +28,7 @@ jobs:
           cp target/release/android-dex-rs dist/
           cp -r assets dist/ 2>/dev/null || true
           tar -C dist -czf android-dex-rs-linux-x86_64.tar.gz .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: android-dex-rs-linux-x86_64
           path: android-dex-rs-linux-x86_64.tar.gz
