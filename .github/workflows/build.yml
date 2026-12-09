@@ -1,0 +1,35 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System deps (eframe/egui)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked --verbose
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp target/release/android-dex-rs dist/
+          cp -r assets dist/ 2>/dev/null || true
+          tar -C dist -czf android-dex-rs-linux-x86_64.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-dex-rs-linux-x86_64
+          path: android-dex-rs-linux-x86_64.tar.gz
+          if-no-files-found: error

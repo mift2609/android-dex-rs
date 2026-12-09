@@ -1,0 +1,8 @@
+[package]
+name = "android-dex-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Samsung DeX alternative for Linux, written in Rust"
+
+[dependencies]
+eframe = "0.38"

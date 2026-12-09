@@ -1,0 +1,232 @@
+mod adb;
+mod scrcpy;
+
+use std::sync::mpsc::{channel, Receiver};
+use std::thread;
+
+use adb::{App, Device};
+use scrcpy::Window;
+
+/// Everything pulled from the device in one background pass.
+struct Report {
+    devices: Vec<Device>,
+    apps: Vec<App>,
+    battery: Option<u8>,
+    root: bool,
+    error: Option<String>,
+}
+
+struct DexApp {
+    devices: Vec<Device>,
+    device: usize,
+    apps: Vec<App>,
+    windows: Vec<Window>,
+    battery: Option<u8>,
+    root: bool,
+    status: String,
+    rx: Option<Receiver<Report>>,
+    filter: String,
+    width: u32,
+    height: u32,
+    dpi: u32,
+}
+
+impl DexApp {
+    fn new() -> Self {
+        let mut app = Self {
+            devices: Vec::new(),
+            device: 0,
+            apps: Vec::new(),
+            windows: Vec::new(),
+            battery: None,
+            root: false,
+            status: "starting…".into(),
+            rx: None,
+            filter: String::new(),
+            width: 1920,
+            height: 1080,
+            dpi: 420,
+        };
+        app.refresh();
+        app
+    }
+
+    fn serial(&self) -> Option<String> {
+        self.devices.get(self.device).map(|d| d.serial.clone())
+    }
+
+    /// Kick off a background refresh; results arrive via the channel.
+    fn refresh(&mut self) {
+        if self.rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.rx = Some(rx);
+        self.status = "loading device…".into();
+        thread::spawn(move || {
+            let report = match adb::devices() {
+                Err(e) => Report {
+                    devices: vec![],
+                    apps: vec![],
+                    battery: None,
+                    root: false,
+                    error: Some(e),
+                },
+                Ok(devices) => {
+                    let serial = devices.first().map(|d| d.serial.clone());
+                    let apps = serial
+                        .as_deref()
+                        .and_then(|s| adb::launchable_apps(s).ok())
+                        .unwrap_or_default();
+                    let battery = serial.as_deref().and_then(adb::battery);
+                    let root = serial.as_deref().map(adb::is_root).unwrap_or(false);
+                    Report { devices, apps, battery, root, error: None }
+                }
+            };
+            let _ = tx.send(report);
+        });
+    }
+
+    fn launch(&mut self, pkg: &str, label: &str) {
+        let Some(serial) = self.serial() else {
+            self.status = "no device".into();
+            return;
+        };
+        match scrcpy::launch(&serial, pkg, label, self.width, self.height, self.dpi) {
+            Ok(w) => {
+                self.status = format!("launched {label}");
+                self.windows.push(w);
+            }
+            Err(e) => self.status = format!("scrcpy failed: {e}"),
+        }
+    }
+}
+
+impl eframe::App for DexApp {
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        use eframe::egui;
+        let ctx = ui.ctx().clone();
+
+        // Drain background report.
+        if let Some(rx) = &self.rx {
+            if let Ok(r) = rx.try_recv() {
+                self.devices = r.devices;
+                self.apps = r.apps;
+                self.battery = r.battery;
+                self.root = r.root;
+                self.device = self.device.min(self.devices.len().saturating_sub(1));
+                self.status = match r.error {
+                    Some(e) => e,
+                    None => format!("{} apps · {} device(s)", self.apps.len(), self.devices.len()),
+                };
+                self.rx = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+
+        // Drop windows whose scrcpy exited.
+        self.windows.retain_mut(|w| w.alive());
+
+        egui::Panel::top("bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Android DEX · Rust");
+                ui.separator();
+                let current = self
+                    .devices
+                    .get(self.device)
+                    .map(|d| d.model.clone())
+                    .unwrap_or_else(|| "no device".into());
+                egui::ComboBox::from_id_salt("dev")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (i, d) in self.devices.iter().enumerate() {
+                            ui.selectable_value(&mut self.device, i, &d.model);
+                        }
+                    });
+                if let Some(b) = self.battery {
+                    ui.label(format!("🔋 {b}%"));
+                }
+                if self.root {
+                    ui.label("root");
+                }
+                if ui.button("Refresh").clicked() {
+                    self.refresh();
+                }
+                ui.separator();
+                ui.label("display");
+                ui.add(egui::DragValue::new(&mut self.width).speed(1.0).range(320..=4096));
+                ui.label("x");
+                ui.add(egui::DragValue::new(&mut self.height).speed(1.0).range(320..=4096));
+                ui.label("dpi");
+                ui.add(egui::DragValue::new(&mut self.dpi).speed(1.0).range(120..=640));
+            });
+        });
+
+        egui::Panel::bottom("tasks").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.windows.is_empty() {
+                    ui.weak("no windows — pick an app");
+                }
+                let mut close: Option<usize> = None;
+                for (i, w) in self.windows.iter().enumerate() {
+                    ui.group(|ui| {
+                        ui.label(&w.title);
+                        if ui.small_button("✕").clicked() {
+                            close = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = close {
+                    let _ = self.windows[i].child.kill();
+                    self.windows.remove(i);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.weak(&self.status);
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Filter");
+                ui.text_edit_singleline(&mut self.filter);
+            });
+            ui.separator();
+            let filter = self.filter.to_lowercase();
+            let mut to_launch: Option<(String, String)> = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for a in &self.apps {
+                        if !filter.is_empty()
+                            && !a.label.to_lowercase().contains(&filter)
+                            && !a.pkg.to_lowercase().contains(&filter)
+                        {
+                            continue;
+                        }
+                        let btn = ui.add_sized([180.0, 64.0], egui::Button::new(&a.label));
+                        if btn.clicked() {
+                            to_launch = Some((a.pkg.clone(), a.label.clone()));
+                        }
+                        btn.on_hover_text(&a.pkg);
+                    }
+                });
+            });
+            if let Some((pkg, label)) = to_launch {
+                self.launch(&pkg, &label);
+            }
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let opts = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1100.0, 720.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Android DEX · Rust",
+        opts,
+        Box::new(|_cc| Ok(Box::new(DexApp::new()))),
+    )
+}
