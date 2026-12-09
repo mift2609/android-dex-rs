@@ -10,6 +10,8 @@ use std::thread;
 use adb::{App, Device, Media, Notif};
 use scrcpy::Window;
 
+const DESKTOP_TITLE: &str = "Android DEX Desktop";
+
 /// Everything pulled from the device in one background pass.
 struct Report {
     devices: Vec<Device>,
@@ -21,11 +23,19 @@ struct Report {
     error: Option<String>,
 }
 
+/// An app waiting for the desktop display id to arrive.
+struct Pending {
+    pkg: String,
+    label: String,
+    activity: String,
+}
+
 struct DexApp {
     devices: Vec<Device>,
     device: usize,
     apps: Vec<App>,
-    windows: Vec<Window>,
+    desktop: Option<Window>,
+    pending: Option<Pending>,
     battery: Option<u8>,
     root: bool,
     notifs: Vec<Notif>,
@@ -52,7 +62,8 @@ impl DexApp {
             devices: Vec::new(),
             device: 0,
             apps: Vec::new(),
-            windows: Vec::new(),
+            desktop: None,
+            pending: None,
             battery: None,
             root: false,
             notifs: Vec::new(),
@@ -136,32 +147,72 @@ impl DexApp {
         }
     }
 
-    fn launch(&mut self, pkg: &str, label: &str) {
+    /// Open (or raise) the DeX desktop window.
+    fn open_desktop(&mut self) {
         let Some(serial) = self.serial() else {
             self.status = "no device".into();
             return;
         };
-        // Already open? Raise its window instead of spawning a second one.
-        if let Some(title) = self
-            .windows
-            .iter()
-            .find(|w| w.pkg == pkg)
-            .map(|w| w.title.clone())
-        {
+        if let Some(w) = &self.desktop {
+            let title = w.title.clone();
             self.status = if scrcpy::focus(&title) {
-                format!("focused {label}")
+                "desktop focused".into()
             } else {
-                format!("{label} already open (no compositor ipc)")
+                "desktop already open".into()
             };
             return;
         }
-        match scrcpy::launch(&serial, pkg, label, self.width, self.height, self.dpi) {
+        if let Err(e) = adb::enable_desktop(&serial) {
+            self.status = e;
+        }
+        match scrcpy::launch_desktop(&serial, DESKTOP_TITLE, self.width, self.height, self.dpi) {
             Ok(w) => {
-                self.status = format!("launched {label}");
-                self.windows.push(w);
+                self.desktop = Some(w);
+                self.status = "desktop starting…".into();
             }
             Err(e) => self.status = format!("scrcpy failed: {e}"),
         }
+    }
+
+    /// Launch an app as a freeform window on the desktop display, starting the
+    /// desktop first if needed.
+    fn open_app(&mut self, pkg: &str, label: &str, activity: &str) {
+        if self.serial().is_none() {
+            self.status = "no device".into();
+            return;
+        }
+        if self.desktop.is_none() {
+            self.open_desktop();
+            if self.desktop.is_none() {
+                return;
+            }
+        }
+        self.pending = Some(Pending {
+            pkg: pkg.to_string(),
+            label: label.to_string(),
+            activity: activity.to_string(),
+        });
+        self.flush_pending();
+    }
+
+    /// Once the display id is known, start the pending app on it.
+    fn flush_pending(&mut self) {
+        let Some(p) = self.pending.as_ref() else { return };
+        let Some(id) = self.desktop.as_ref().and_then(|w| w.display()) else {
+            return;
+        };
+        let Some(serial) = self.serial() else { return };
+        let (pkg, label, activity) = (p.pkg.clone(), p.label.clone(), p.activity.clone());
+        self.status = match adb::start_on_display(&serial, id, &pkg, &activity) {
+            Ok(_) => {
+                if let Some(w) = &self.desktop {
+                    scrcpy::focus(&w.title);
+                }
+                format!("{label} → display {id}")
+            }
+            Err(e) => e,
+        };
+        self.pending = None;
     }
 
     /// Real label when known, else the package-derived fallback.
@@ -306,8 +357,14 @@ impl eframe::App for DexApp {
             }
         }
 
-        // Drop windows whose scrcpy exited.
-        self.windows.retain_mut(|w| w.alive());
+        // Drop the desktop window when its scrcpy exited; then start any app
+        // that was waiting for the display id.
+        if let Some(w) = &mut self.desktop {
+            if !w.alive() {
+                self.desktop = None;
+            }
+        }
+        self.flush_pending();
 
         // Drain incremental label/icon results as they resolve.
         if self.label_rx.is_some() {
@@ -351,6 +408,9 @@ impl eframe::App for DexApp {
                 if ui.button("Refresh").clicked() {
                     self.refresh();
                 }
+                if ui.button("Desktop").clicked() {
+                    self.open_desktop();
+                }
                 if ui.button("Screenshot").clicked() {
                     self.screenshot(&ctx);
                 }
@@ -365,24 +425,41 @@ impl eframe::App for DexApp {
         });
 
         egui::Panel::bottom("tasks").show(ui, |ui| {
+            let mut close = false;
+            let mut focus = false;
             ui.horizontal_wrapped(|ui| {
-                if self.windows.is_empty() {
-                    ui.weak("no windows — pick an app");
-                }
-                let mut close: Option<usize> = None;
-                for (i, w) in self.windows.iter().enumerate() {
-                    ui.group(|ui| {
-                        ui.label(&w.title);
-                        if ui.small_button("✕").clicked() {
-                            close = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = close {
-                    let _ = self.windows[i].child.kill();
-                    self.windows.remove(i);
+                match &self.desktop {
+                    None => {
+                        ui.weak("no desktop — press Desktop or pick an app");
+                    }
+                    Some(w) => {
+                        ui.group(|ui| {
+                            let id = w
+                                .display()
+                                .map(|d| format!("  (display {d})"))
+                                .unwrap_or_default();
+                            ui.label(format!("{}{id}", w.title));
+                            if ui.small_button("⬈").clicked() {
+                                focus = true;
+                            }
+                            if ui.small_button("✕").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
                 }
             });
+            if focus {
+                if let Some(w) = &self.desktop {
+                    scrcpy::focus(&w.title);
+                }
+            }
+            if close {
+                if let Some(mut w) = self.desktop.take() {
+                    let _ = w.child.kill();
+                    self.status = "desktop closed".into();
+                }
+            }
             ui.horizontal(|ui| {
                 ui.weak(&self.status);
             });
@@ -470,7 +547,7 @@ impl eframe::App for DexApp {
             });
             ui.separator();
             let filter = self.filter.to_lowercase();
-            let mut to_launch: Option<(String, String)> = None;
+            let mut to_launch: Option<(String, String, String)> = None;
             let mut to_stop: Option<String> = None;
             let mut to_keymap: Option<String> = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -493,12 +570,12 @@ impl eframe::App for DexApp {
                         };
                         let btn = ui.add_sized([180.0, 64.0], b);
                         if btn.clicked() {
-                            to_launch = Some((a.pkg.clone(), lbl.clone()));
+                            to_launch = Some((a.pkg.clone(), lbl.clone(), a.activity.clone()));
                         }
                         let btn = btn.on_hover_text(&a.pkg);
                         btn.context_menu(|ui| {
                             if ui.button("Open").clicked() {
-                                to_launch = Some((a.pkg.clone(), lbl.clone()));
+                                to_launch = Some((a.pkg.clone(), lbl.clone(), a.activity.clone()));
                                 ui.close();
                             }
                             if ui.button("Stop app").clicked() {
@@ -513,8 +590,8 @@ impl eframe::App for DexApp {
                     }
                 });
             });
-            if let Some((pkg, label)) = to_launch {
-                self.launch(&pkg, &label);
+            if let Some((pkg, label, activity)) = to_launch {
+                self.open_app(&pkg, &label, &activity);
             }
             if let Some(pkg) = to_stop {
                 self.act(Act::Stop(pkg));

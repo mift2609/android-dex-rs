@@ -126,6 +126,30 @@ pub fn is_root(serial: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Globals that make the virtual display behave like a desktop: freeform
+/// windows on external displays, and apps that don't declare multi-display
+/// support allowed to run there anyway (Samsung DeX needs both).
+pub fn enable_desktop(serial: &str) -> Result<String, String> {
+    sh(
+        serial,
+        "settings put global enable_freeform_support 1; \
+         settings put global force_allow_on_external_displays 1",
+    )
+}
+
+/// Launch an app onto the virtual desktop display as a freeform window.
+pub fn start_on_display(
+    serial: &str,
+    display: i64,
+    pkg: &str,
+    activity: &str,
+) -> Result<String, String> {
+    sh(
+        serial,
+        &format!("am start --display {display} --windowingMode 5 -n {pkg}/{activity}"),
+    )
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notif {
     pub pkg: String,

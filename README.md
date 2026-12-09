@@ -9,9 +9,12 @@ source, Flutter+Kotlin).
 Lazy architecture: reuse the ecosystem instead of rebuilding it.
 
 - **Desktop UI** — Rust + egui (`eframe`). Launcher, taskbar, device panel.
-- **Per-app window** — one `scrcpy --new-display=WxH/DPI --start-app=+<pkg>`
-  process per app. scrcpy 5.x owns the virtual display, video, audio and input;
-  each app gets a real resizable desktop window.
+- **DeX desktop** — one `scrcpy --new-display=WxH/DPI` process mirrors a single
+  virtual display in one window. On Samsung that display hosts the DeX home
+  (`com.sec.android.app.launcher/...SecondaryLauncher`) with its taskbar.
+- **Apps** — launched as freeform windows onto that display with
+  `am start --display <id> --windowingMode 5`. Two globals enable it:
+  `enable_freeform_support` and `force_allow_on_external_displays`.
 - **Device control** — `adb shell` (launch/kill/query) and `dumpsys` (battery,
   notifications, media). Root (`su -c`) is used when present.
 
@@ -27,7 +30,9 @@ cargo run --release          # needs: adb, scrcpy>=3, a connected device with US
 
 - [x] device detect, app grid, launch in virtual display, taskbar, battery
 - [x] real app labels/icons (APK pulled once, parsed with `apk-info`, disk-cached)
-- [x] focus/raise an already-open app window (niri IPC; wmctrl fallback on X11)
+- [x] DeX desktop: one scrcpy window running the phone's DeX home + taskbar
+- [x] apps as freeform windows on the desktop display (`am start --display`)
+- [x] focus/raise the desktop window (niri IPC; wmctrl fallback on X11)
 - [x] notification stream (`dumpsys notification` parser)
 - [x] media session panel (`dumpsys media_session`)
 - [x] volume / wake / sleep / kill-app shortcuts, screenshot viewer

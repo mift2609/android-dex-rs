@@ -1,21 +1,79 @@
-use std::process::{Child, Command};
+//! Thin scrcpy orchestration. The Rust side owns no video: scrcpy creates one
+//! virtual display and mirrors it in a single window. On Samsung that display
+//! becomes a DeX desktop (secondary home + taskbar). Apps are launched onto it
+//! with `am start --display <id>` (see `adb::start_on_display`).
 
-/// One mirrored app: a running scrcpy instance owning its own desktop window.
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+/// The desktop window: one scrcpy process owning the virtual display.
 pub struct Window {
-    pub pkg: String,
     pub title: String,
     pub child: Child,
+    /// Display id reported by the scrcpy server, set asynchronously.
+    display: Arc<Mutex<Option<i64>>>,
 }
 
 impl Window {
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+
+    /// The virtual display id, once the server has reported it.
+    pub fn display(&self) -> Option<i64> {
+        *self.display.lock().unwrap()
+    }
 }
 
-/// Bring an already-open scrcpy window to the front.
-/// niri (Wayland) via its IPC; wmctrl fallback on X11. Returns false if the
-/// window is not in the compositor's list (e.g. closed already).
+/// Start scrcpy on a fresh virtual display and mirror it in one window.
+pub fn launch_desktop(
+    serial: &str,
+    title: &str,
+    width: u32,
+    height: u32,
+    dpi: u32,
+) -> std::io::Result<Window> {
+    let mut child = Command::new("scrcpy")
+        .args([
+            "-s",
+            serial,
+            &format!("--new-display={width}x{height}/{dpi}"),
+            &format!("--window-title={title}"),
+            "--no-audio",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let display = Arc::new(Mutex::new(None));
+    if let Some(err) = child.stderr.take() {
+        let cell = display.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Some(id) = parse_display_id(&line) {
+                    *cell.lock().unwrap() = Some(id);
+                }
+            }
+        });
+    }
+
+    Ok(Window {
+        title: title.to_string(),
+        child,
+        display,
+    })
+}
+
+/// `[server] INFO: New display: 1920x1080/420 (id=77)` → `77`.
+fn parse_display_id(line: &str) -> Option<i64> {
+    let rest = &line[line.find("New display")?..];
+    let rest = &rest[rest.find("(id=")? + 4..];
+    rest.split(')').next()?.trim().parse().ok()
+}
+
+/// Bring an already-open window to the front. niri IPC, wmctrl fallback.
 pub fn focus(title: &str) -> bool {
     niri_focus(title) || wmctrl_focus(title)
 }
@@ -58,32 +116,6 @@ fn wmctrl_focus(title: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Launch an app on a fresh virtual display (DeX-style window).
-/// scrcpy does the video/input/audio work; we only orchestrate.
-pub fn launch(
-    serial: &str,
-    pkg: &str,
-    title: &str,
-    width: u32,
-    height: u32,
-    dpi: u32,
-) -> std::io::Result<Window> {
-    let child = Command::new("scrcpy")
-        .args([
-            "-s",
-            serial,
-            &format!("--new-display={width}x{height}/{dpi}"),
-            &format!("--start-app=+{pkg}"),
-            &format!("--window-title={title}"),
-        ])
-        .spawn()?;
-    Ok(Window {
-        pkg: pkg.to_string(),
-        title: title.to_string(),
-        child,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,9 +123,18 @@ mod tests {
     #[test]
     fn finds_window_by_title() {
         let json = r#"[{"id":77,"title":"OC | Greeting","app_id":"kitty"},
-                       {"id":78,"title":"Dialer (com.samsung.android.dialer)","app_id":"scrcpy"}]"#;
-        assert_eq!(find_window_id(json, "Dialer (com.samsung.android.dialer)"), Some(78));
+                       {"id":78,"title":"Android DEX Desktop","app_id":"scrcpy"}]"#;
+        assert_eq!(find_window_id(json, "Android DEX Desktop"), Some(78));
         assert_eq!(find_window_id(json, "nope"), None);
         assert_eq!(find_window_id("not json", "x"), None);
+    }
+
+    #[test]
+    fn display_id_parsed() {
+        assert_eq!(
+            parse_display_id("[server] INFO: New display: 1920x1080/420 (id=77)"),
+            Some(77)
+        );
+        assert_eq!(parse_display_id("Device: [samsung] SM-F731B"), None);
     }
 }
