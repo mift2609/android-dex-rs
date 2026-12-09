@@ -31,7 +31,8 @@ cargo run --release          # needs: adb, scrcpy>=3, a connected device with US
 - [x] notification stream (`dumpsys notification` parser)
 - [x] media session panel (`dumpsys media_session`)
 - [x] volume / wake / sleep / kill-app shortcuts, screenshot viewer
-- [ ] per-app keyboard-mapping / gaming profile
+- [x] per-app keyboard macros (host key → `input tap/swipe/key/text`, saved to cache)
+- [ ] in-game overlay remapping (needs scrcpy control-socket client; see `src/keymap.rs`)
 
 ## vs. Android DEX
 

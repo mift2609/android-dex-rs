@@ -1,4 +1,5 @@
 mod adb;
+mod keymap;
 mod labels;
 mod scrcpy;
 
@@ -34,6 +35,9 @@ struct DexApp {
     labels: HashMap<String, String>,
     icons: HashMap<String, eframe::egui::TextureHandle>,
     label_rx: Option<Receiver<(String, String, Option<Vec<u8>>)>>,
+    keymap: keymap::Keymap,
+    km_pkg: Option<String>,
+    km_rows: Vec<keymap::Row>,
     status: String,
     rx: Option<Receiver<Report>>,
     filter: String,
@@ -58,6 +62,9 @@ impl DexApp {
             labels: HashMap::new(),
             icons: HashMap::new(),
             label_rx: None,
+            keymap: keymap::load(),
+            km_pkg: None,
+            km_rows: Vec::new(),
             status: "starting…".into(),
             rx: None,
             filter: String::new(),
@@ -192,6 +199,52 @@ impl DexApp {
             return;
         }
         self.label_rx = Some(labels::fetch(serial.to_string(), missing));
+    }
+
+    fn open_keymap(&mut self, pkg: &str) {
+        self.km_rows = self
+            .keymap
+            .get(pkg)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, a)| keymap::Row { key: k.clone(), action: a.clone() })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.km_pkg = Some(pkg.to_string());
+    }
+
+    /// Send a macro action to the device via `adb shell input`.
+    fn run_action(&mut self, action: &str) {
+        let Some(serial) = self.serial() else {
+            self.status = "no device".into();
+            return;
+        };
+        let Some(cmd) = keymap::command(action) else {
+            self.status = format!("bad action: {action}");
+            return;
+        };
+        self.status = match adb::sh(&serial, &cmd) {
+            Ok(_) => format!("→ {action}"),
+            Err(e) => e,
+        };
+    }
+
+    fn save_keymap(&mut self) {
+        let Some(pkg) = self.km_pkg.clone() else {
+            return;
+        };
+        let map: std::collections::BTreeMap<String, String> = self
+            .km_rows
+            .iter()
+            .filter(|r| !r.key.trim().is_empty() && !r.action.trim().is_empty())
+            .map(|r| (r.key.trim().to_string(), r.action.trim().to_string()))
+            .collect();
+        self.keymap.insert(pkg, map);
+        self.status = match keymap::save(&self.keymap) {
+            Ok(_) => "keymap saved".into(),
+            Err(e) => e.to_string(),
+        };
     }
 }
 
@@ -419,6 +472,7 @@ impl eframe::App for DexApp {
             let filter = self.filter.to_lowercase();
             let mut to_launch: Option<(String, String)> = None;
             let mut to_stop: Option<String> = None;
+            let mut to_keymap: Option<String> = None;
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for a in &self.apps {
@@ -451,6 +505,10 @@ impl eframe::App for DexApp {
                                 to_stop = Some(a.pkg.clone());
                                 ui.close();
                             }
+                            if ui.button("Keymap…").clicked() {
+                                to_keymap = Some(a.pkg.clone());
+                                ui.close();
+                            }
                         });
                     }
                 });
@@ -460,6 +518,9 @@ impl eframe::App for DexApp {
             }
             if let Some(pkg) = to_stop {
                 self.act(Act::Stop(pkg));
+            }
+            if let Some(pkg) = to_keymap {
+                self.open_keymap(&pkg);
             }
         });
 
@@ -472,6 +533,77 @@ impl eframe::App for DexApp {
                 });
             }
             self.show_shot = open;
+        }
+
+        if let Some(pkg) = self.km_pkg.clone() {
+            let mut open = true;
+            let mut remove: Option<usize> = None;
+            egui::Window::new(format!("Keymap · {pkg}"))
+                .open(&mut open)
+                .show(&ctx, |ui| {
+                    ui.label(
+                        "host key → adb input   (tap X Y · swipe X1 Y1 X2 Y2 [ms] · key CODE · text STR)",
+                    );
+                    for (i, row) in self.km_rows.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.key)
+                                    .desired_width(70.0)
+                                    .hint_text("key"),
+                            );
+                            ui.label("→");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.action)
+                                    .desired_width(240.0)
+                                    .hint_text("tap 540 1200"),
+                            );
+                            if ui.small_button("✕").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = remove {
+                        self.km_rows.remove(i);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("+ row").clicked() {
+                            self.km_rows.push(keymap::Row::default());
+                        }
+                        if ui.button("Save").clicked() {
+                            self.save_keymap();
+                        }
+                    });
+
+                    ui.separator();
+                    ui.weak("focus this window and press a mapped key to fire it");
+                    let pressed: Vec<String> = ctx.input(|i| {
+                        i.events
+                            .iter()
+                            .filter_map(|e| match e {
+                                egui::Event::Key { key, pressed: true, .. } => {
+                                    Some(key.name().to_string())
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    });
+                    let mut fire: Vec<String> = Vec::new();
+                    if !pressed.is_empty() && ctx.memory(|m| m.focused().is_none()) {
+                        for k in pressed {
+                            if let Some(r) =
+                                self.km_rows.iter().find(|r| r.key.eq_ignore_ascii_case(&k))
+                            {
+                                fire.push(r.action.clone());
+                            }
+                        }
+                    }
+                    for a in fire {
+                        self.run_action(&a);
+                    }
+                });
+            if !open {
+                self.km_pkg = None;
+            }
         }
     }
 }
