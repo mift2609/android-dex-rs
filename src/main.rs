@@ -1,6 +1,8 @@
 mod adb;
+mod labels;
 mod scrcpy;
 
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
 
@@ -29,6 +31,9 @@ struct DexApp {
     media: Vec<Media>,
     shot: Option<eframe::egui::TextureHandle>,
     show_shot: bool,
+    labels: HashMap<String, String>,
+    icons: HashMap<String, eframe::egui::TextureHandle>,
+    label_rx: Option<Receiver<(String, String, Option<Vec<u8>>)>>,
     status: String,
     rx: Option<Receiver<Report>>,
     filter: String,
@@ -50,6 +55,9 @@ impl DexApp {
             media: Vec::new(),
             shot: None,
             show_shot: false,
+            labels: HashMap::new(),
+            icons: HashMap::new(),
+            label_rx: None,
             status: "starting…".into(),
             rx: None,
             filter: String::new(),
@@ -121,7 +129,8 @@ impl DexApp {
         }
     }
 
-    fn launch(&mut self, pkg: &str, label: &str) {        let Some(serial) = self.serial() else {
+    fn launch(&mut self, pkg: &str, label: &str) {
+        let Some(serial) = self.serial() else {
             self.status = "no device".into();
             return;
         };
@@ -132,6 +141,43 @@ impl DexApp {
             }
             Err(e) => self.status = format!("scrcpy failed: {e}"),
         }
+    }
+
+    /// Real label when known, else the package-derived fallback.
+    fn app_label(&self, a: &App) -> String {
+        self.labels.get(&a.pkg).cloned().unwrap_or_else(|| a.label.clone())
+    }
+
+    /// Decode PNG/WebP/JPEG icon bytes and keep the texture for this package.
+    fn set_icon(&mut self, ctx: &eframe::egui::Context, pkg: &str, bytes: &[u8]) {
+        if self.icons.contains_key(pkg) {
+            return;
+        }
+        let Ok(img) = image::load_from_memory(bytes) else {
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color = eframe::egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        let tex = ctx.load_texture(format!("icon:{pkg}"), color, eframe::egui::TextureOptions::LINEAR);
+        self.icons.insert(pkg.to_string(), tex);
+    }
+
+    /// Resolve labels/icons for apps not yet in the on-disk cache.
+    fn fetch_labels(&mut self, serial: &str) {
+        if self.label_rx.is_some() {
+            return;
+        }
+        let missing: Vec<String> = self
+            .apps
+            .iter()
+            .filter(|a| !labels::is_cached(&a.pkg))
+            .map(|a| a.pkg.clone())
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        self.label_rx = Some(labels::fetch(serial.to_string(), missing));
     }
 }
 
@@ -178,6 +224,16 @@ impl eframe::App for DexApp {
                     None => format!("{} apps · {} device(s)", self.apps.len(), self.devices.len()),
                 };
                 self.rx = None;
+
+                for (pkg, (lbl, icon)) in labels::load_cached() {
+                    self.labels.insert(pkg.clone(), lbl);
+                    if let Some(bytes) = &icon {
+                        self.set_icon(&ctx, &pkg, bytes);
+                    }
+                }
+                if let Some(serial) = self.serial() {
+                    self.fetch_labels(&serial);
+                }
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
@@ -185,6 +241,23 @@ impl eframe::App for DexApp {
 
         // Drop windows whose scrcpy exited.
         self.windows.retain_mut(|w| w.alive());
+
+        // Drain incremental label/icon results as they resolve.
+        if self.label_rx.is_some() {
+            let mut got = Vec::new();
+            if let Some(rx) = &self.label_rx {
+                while let Ok(x) = rx.try_recv() {
+                    got.push(x);
+                }
+            }
+            for (pkg, lbl, icon) in got {
+                self.labels.insert(pkg.clone(), lbl);
+                if let Some(bytes) = &icon {
+                    self.set_icon(&ctx, &pkg, bytes);
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
 
         egui::Panel::top("bar").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -335,20 +408,29 @@ impl eframe::App for DexApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for a in &self.apps {
+                        let lbl = self.app_label(a);
                         if !filter.is_empty()
-                            && !a.label.to_lowercase().contains(&filter)
+                            && !lbl.to_lowercase().contains(&filter)
                             && !a.pkg.to_lowercase().contains(&filter)
                         {
                             continue;
                         }
-                        let btn = ui.add_sized([180.0, 64.0], egui::Button::new(&a.label));
+                        let b = match self.icons.get(&a.pkg) {
+                            Some(tex) => {
+                                let img = egui::Image::from_texture(tex)
+                                    .fit_to_exact_size(egui::vec2(32.0, 32.0));
+                                egui::Button::image_and_text(img, &lbl)
+                            }
+                            None => egui::Button::new(&lbl),
+                        };
+                        let btn = ui.add_sized([180.0, 64.0], b);
                         if btn.clicked() {
-                            to_launch = Some((a.pkg.clone(), a.label.clone()));
+                            to_launch = Some((a.pkg.clone(), lbl.clone()));
                         }
                         let btn = btn.on_hover_text(&a.pkg);
                         btn.context_menu(|ui| {
                             if ui.button("Open").clicked() {
-                                to_launch = Some((a.pkg.clone(), a.label.clone()));
+                                to_launch = Some((a.pkg.clone(), lbl.clone()));
                                 ui.close();
                             }
                             if ui.button("Stop app").clicked() {

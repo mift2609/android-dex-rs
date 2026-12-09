@@ -26,11 +26,11 @@ cargo run --release          # needs: adb, scrcpy>=3, a connected device with US
 ## Roadmap
 
 - [x] device detect, app grid, launch in virtual display, taskbar, battery
-- [ ] real app labels/icons (needs PackageManager via on-device helper or `aapt2`)
+- [x] real app labels/icons (APK pulled once, parsed with `apk-info`, disk-cached)
 - [ ] window focus/raise for an already-running app (currently one window per click)
-- [ ] notification stream (`dumpsys notification` parser)
-- [ ] media session panel (`dumpsys media_session`)
-- [ ] volume / wake / sleep / kill-app shortcuts
+- [x] notification stream (`dumpsys notification` parser)
+- [x] media session panel (`dumpsys media_session`)
+- [x] volume / wake / sleep / kill-app shortcuts, screenshot viewer
 - [ ] per-app keyboard-mapping / gaming profile
 
 ## vs. Android DEX

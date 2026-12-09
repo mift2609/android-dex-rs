@@ -6,4 +6,5 @@ description = "Samsung DeX alternative for Linux, written in Rust"
 
 [dependencies]
 eframe = "0.38"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp", "jpeg"] }
+apk-info = "1.1"
